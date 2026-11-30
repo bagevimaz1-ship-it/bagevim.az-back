@@ -192,7 +192,7 @@ public class CreateReviewDto
 public class OutgoingEmailLog
 {
     public string Id { get; set; } = Guid.NewGuid().ToString("N")[..8].ToUpperInvariant();
-    public string FromAddress { get; set; } = "noreply@bagevim.az";
+    public string FromAddress { get; set; } = "bagevim.az1@gmail.com";
     public string FromName { get; set; } = "bagevim.az Rəsmi";
     public string ToAddress { get; set; } = string.Empty;
     public string Subject { get; set; } = string.Empty;

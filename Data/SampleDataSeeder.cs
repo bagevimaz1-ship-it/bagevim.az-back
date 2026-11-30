@@ -11,12 +11,12 @@ public static class SampleDataSeeder
         var (defaultHash, defaultSalt) = JwtTokenService.HashPassword("Bagevim2026!");
         var (adminHash, adminSalt) = JwtTokenService.HashPassword("Admin123!");
 
-        // Add default Admin account
+        // Add default Admin account with official bagevim.az1@gmail.com
         users.Add(new UserAccount
         {
             Id = "USR-ADMIN1",
             FullName = "bagevim.az Baş Admin",
-            Email = "admin@bagevim.az",
+            Email = "bagevim.az1@gmail.com",
             PhoneNormalized = "+994502220000",
             PhoneFormatted = "+994 (50) 222-00-00",
             PasswordHash = adminHash,

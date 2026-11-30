@@ -75,6 +75,13 @@ public class ResetPasswordRequestDto
     public string NewPassword { get; set; } = string.Empty;
 }
 
+public class ChangePasswordRequestDto
+{
+    public string? CurrentPassword { get; set; }
+    public string? OtpCode { get; set; }
+    public string NewPassword { get; set; } = string.Empty;
+}
+
 public class AuthResponseDto
 {
     public string Token { get; set; } = string.Empty;
@@ -84,5 +91,5 @@ public class AuthResponseDto
     public bool RequiresEmailVerification { get; set; }
     // Included when SMTP is in dev/sandbox mode so user can test verification immediately before bagevim.az mail is connected
     public string? DevVerificationCodePreview { get; set; }
-    public string EmailSenderAddress { get; set; } = "noreply@bagevim.az";
+    public string EmailSenderAddress { get; set; } = "bagevim.az1@gmail.com";
 }

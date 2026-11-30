@@ -43,8 +43,9 @@ builder.Services.AddCors(options =>
                     return true;
                 }
 
-                // Allow Vercel deployments (*.vercel.app) and bagevim.az domains
+                // Allow Vercel deployments (*.vercel.app), Render (*.onrender.com), and bagevim.az domains
                 if (uri.Host.EndsWith(".vercel.app", StringComparison.OrdinalIgnoreCase) ||
+                    uri.Host.EndsWith(".onrender.com", StringComparison.OrdinalIgnoreCase) ||
                     uri.Host.EndsWith("bagevim.az", StringComparison.OrdinalIgnoreCase))
                 {
                     return true;
@@ -133,27 +134,93 @@ if (args.Contains("--verify"))
     var jwt = scope.ServiceProvider.GetRequiredService<JwtTokenService>();
     var emailSvc = scope.ServiceProvider.GetRequiredService<EmailService>();
 
+    var passed = 0;
+    var failed = 0;
+    void AssertTest(string name, bool condition, string details)
+    {
+        if (condition)
+        {
+            passed++;
+            Console.WriteLine($"[PASS] {name} -> {details}");
+        }
+        else
+        {
+            failed++;
+            Console.WriteLine($"[FAIL] {name} -> {details}");
+        }
+    }
+
+    // 1. Seeded Hosts, Customers & Villas
     var hosts = repo.GetAllHostsWithVillas();
     var customers = repo.GetAllCustomers();
     var villas = repo.GetAllVillas();
+    AssertTest("Test 01: 30 Sahibkar (15x2 ev, 15x1 ev)", hosts.Count == 30 && hosts.Count(h => h.VillasCount == 2) == 15 && hosts.Count(h => h.VillasCount == 1) == 15, $"Hosts={hosts.Count} (2-ev={hosts.Count(h => h.VillasCount == 2)}, 1-ev={hosts.Count(h => h.VillasCount == 1)})");
+    AssertTest("Test 02: 30 Müştəri bazası", customers.Count == 30, $"Customers={customers.Count}");
+    AssertTest("Test 03: 45 Bağ Evi & 5 Rakurslu Qalereya", villas.Count == 45 && villas.All(v => v.GalleryUrls.Count == 5), $"Villas={villas.Count}, AllHave5Photos={villas.All(v => v.GalleryUrls.Count == 5)}");
 
+    // 2. Azerbaijani Phone Validator
     var p1Ok = AzerbaijaniPhoneValidator.TryNormalize("+994 50 211 45 01", out var n1, out var f1, out _);
-    var p2Bad = AzerbaijaniPhoneValidator.TryNormalize("+994 50 211 45 01 99", out _, out _, out _);
-    var kupcaCheck = repo.CheckKupcaRegistry("KUP-AZ-104501");
-    var qabalaReviews = repo.GetReviewsByVillaId("qbl-01");
-    var availCalc = repo.CalculateAvailabilityAndPrice("qbl-01", "2026-12-10", "2026-12-14");
-    var qabalaVilla = repo.GetVillaById("qbl-01");
+    var p2Ok = AzerbaijaniPhoneValidator.TryNormalize("055-312-60-02", out var n2, out _, out _);
+    var p3Bad = AzerbaijaniPhoneValidator.TryNormalize("+994 50 211 45 01 99", out _, out _, out _);
+    var p4Bad = AzerbaijaniPhoneValidator.TryNormalize("+994 88 123 45 67", out _, out _, out _);
+    AssertTest("Test 04: AZ Mobil Nömrə Validatoru (+994 & 9 rəqəm)", p1Ok && p2Ok && !p3Bad && !p4Bad && n1 == "+994502114501" && n2 == "+994553126002", $"Normalized={n1} ({f1}), Reject>9Digits={!p3Bad}, RejectBadPrefix={!p4Bad}");
 
-    Console.WriteLine($"[VERIFY] Hosts: {hosts.Count} (2-villa hosts: {hosts.Count(h => h.VillasCount == 2)}, 1-villa hosts: {hosts.Count(h => h.VillasCount == 1)})");
-    Console.WriteLine($"[VERIFY] Customers: {customers.Count}");
-    Console.WriteLine($"[VERIFY] Total Villas: {villas.Count} (All Kupça verified: {villas.Count(v => v.IsKupcaVerified && !string.IsNullOrWhiteSpace(v.KupcaCode))})");
-    Console.WriteLine($"[VERIFY] Kupça Check (KUP-AZ-104501): Found={kupcaCheck.Found}, Owner={kupcaCheck.HostName}, Villa={kupcaCheck.VillaTitle}");
-    Console.WriteLine($"[VERIFY] Gallery Photos per Villa (qbl-01): {qabalaVilla?.GalleryUrls.Count} photos");
-    Console.WriteLine($"[VERIFY] Availability & Price Calc (qbl-01, 4 nights): Available={availCalc.IsAvailable}, Nights={availCalc.NightsCount}, Discount={availCalc.DiscountPercent}%, Total={availCalc.TotalPriceAzn} AZN, 20% Deposit={availCalc.Deposit20PercentAzn} AZN");
-    Console.WriteLine($"[VERIFY] Villa qbl-01 Reviews Count: {qabalaReviews.Count}, Rating: {qabalaVilla?.Rating}");
-    Console.WriteLine($"[VERIFY] AZ Phone Validator (+994 50 211 45 01): {p1Ok} -> {n1} / {f1}");
-    Console.WriteLine($"[VERIFY] AZ Phone Validator Reject >9 digits: {!p2Bad}");
-    Console.WriteLine($"[VERIFY] Email Service Sender: {emailSvc.SenderEmail}");
+    // 3. Official Kupça (Çıxarış) Registry & Conflict Check
+    var kupca1 = repo.CheckKupcaRegistry("KUP-AZ-104501");
+    var kupcaFree = repo.CheckKupcaRegistry("KUP-AZ-999888");
+    var kupcaConflict = repo.AssignAndVerifyVillaKupca("qub-02", "KUP-AZ-104501");
+    AssertTest("Test 05: Kupça (Çıxarış) Reyestr Yoxlaması", kupca1.Found && kupca1.HostId == "HST-01" && !kupcaFree.Found && kupcaConflict.Status == "Conflict", $"KUP-AZ-104501 Owner={kupca1.HostName}, FreeCode={!kupcaFree.Found}, ConflictBlocked={kupcaConflict.Status == "Conflict"}");
+
+    // 4. User Registration + 6-Digit Email OTP + JWT Token
+    var testUser = repo.CreateUser("Test İstifadəçi", "test.verify@bagevim.az", "+994507654321", "+994 (50) 765-43-21", "Secret123!", "Customer");
+    var otpCode = testUser.EmailVerificationCode!;
+    var emailLog = emailSvc.SendVerificationCodeAsync(testUser.Email, testUser.FullName, otpCode, "Test Təsdiqi").GetAwaiter().GetResult();
+    var (jwtToken, _) = jwt.GenerateToken(testUser);
+    var validatedUserId = jwt.ValidateTokenAndGetUserId($"Bearer {jwtToken}");
+    var pwdValid = JwtTokenService.VerifyPassword("Secret123!", testUser.PasswordHash, testUser.PasswordSalt);
+    AssertTest("Test 06: Qeydiyyat, Şifrə Hash, JWT & bagevim.az1@gmail.com OTP", otpCode.Length == 6 && emailLog.FromAddress == "bagevim.az1@gmail.com" && validatedUserId == testUser.Id && pwdValid, $"UserId={testUser.Id}, OTP={otpCode}, From={emailLog.FromAddress}, JWTValid={validatedUserId == testUser.Id}");
+
+    // 5. Availability Calendar, Multi-Night Discount & Overlap Detection
+    var availBefore = repo.CalculateAvailabilityAndPrice("ism-06", "2026-12-20", "2026-12-24"); // 4 nights -> 5% discount
+    var createdBooking = repo.CreateBooking(new Bagevim.Api.Models.CreateBookingDto
+    {
+        VillaId = "ism-06",
+        VillaTitle = "İsmayıllı Lahıc Dağ Kotteci",
+        Region = "İsmayıllı",
+        CheckInDate = "2026-12-20",
+        CheckOutDate = "2026-12-24",
+        Guests = "4-6 nəfər",
+        CustomerName = "Test Müştəri",
+        CustomerPhone = "+994507654321",
+        PaymentMethod = "Deposit20Card"
+    }, "+994507654321", "+994 (50) 765-43-21", testUser);
+    var availAfter = repo.CalculateAvailabilityAndPrice("ism-06", "2026-12-21", "2026-12-23"); // Overlaps with 20..24
+    AssertTest("Test 07: Təqvim, Endirim (5%) və Dolu Tarix Bloklaması", availBefore.IsAvailable && availBefore.NightsCount == 4 && availBefore.DiscountPercent == 5 && !availAfter.IsAvailable, $"BeforeAvailable={availBefore.IsAvailable}, Total={availBefore.TotalPriceAzn} AZN, BookingId={createdBooking.Id}, OverlapBlocked={!availAfter.IsAvailable}");
+
+    // 6. Live Guest Reviews & Rating Recalculation
+    var revBeforeCount = repo.GetReviewsByVillaId("qbl-01").Count;
+    var addedRev = repo.AddReview("qbl-01", new Bagevim.Api.Models.CreateReviewDto { Rating = 5, Comment = "Möhtəşəm dağ mənzərəsi və təmiz hovuz!" }, testUser);
+    var revAfterCount = repo.GetReviewsByVillaId("qbl-01").Count;
+    AssertTest("Test 08: Canlı Qonaq Rəyləri və Ulduz Reytinqi", revAfterCount == revBeforeCount + 1 && addedRev.Rating == 5, $"Reviews={revBeforeCount}->{revAfterCount}, VillaRating={repo.GetVillaById("qbl-01")?.Rating}");
+
+    // 7. Favorites, Host Villa CRUD & Admin Toggle
+    var favs = repo.ToggleFavoriteVilla(testUser.Id, "qbl-01");
+    var newVilla = repo.AddVilla(new Bagevim.Api.Models.Villa
+    {
+        Title = "Qəbələ Test Chalet",
+        Region = "Qəbələ",
+        Price = 310,
+        KupcaCode = "KUP-AZ-777888"
+    }, testUser);
+    var updatedVilla = repo.UpdateVilla(newVilla.Id, new Bagevim.Api.Models.Villa { Title = "Qəbələ Yenilənmiş Chalet", Price = 340 });
+    var toggledVip = repo.ToggleVillaFeatured(newVilla.Id);
+    var deletedOk = repo.DeleteVilla(newVilla.Id);
+    AssertTest("Test 09: Favorit, Yeni Villa CRUD, VIP & Silmə", favs.Contains("qbl-01") && updatedVilla?.Price == 340 && toggledVip?.Featured == true && deletedOk, $"FavCount={favs.Count}, UpdatedPrice={updatedVilla?.Price}, VIP={toggledVip?.Featured}, Deleted={deletedOk}");
+
+    Console.WriteLine($"==================================================================");
+    Console.WriteLine($"[SUMMARY] C# BACKEND TESTS: {passed} PASSED, {failed} FAILED");
+    Console.WriteLine($"==================================================================");
+    if (failed > 0) Environment.Exit(1);
     return;
 }
 

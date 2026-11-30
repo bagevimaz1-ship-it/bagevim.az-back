@@ -325,6 +325,62 @@ public class AuthController : ControllerBase
         });
     }
 
+    [HttpPost("change-password")]
+    public ActionResult<AuthResponseDto> ChangePassword([FromBody] ChangePasswordRequestDto dto)
+    {
+        var authHeader = Request.Headers.Authorization.ToString();
+        var userId = _jwtService.ValidateTokenAndGetUserId(authHeader);
+        if (string.IsNullOrWhiteSpace(userId))
+        {
+            return Unauthorized(new { message = "Şifrəni yeniləmək üçün hesabınıza daxil olun." });
+        }
+
+        var user = _repository.GetUserById(userId);
+        if (user == null)
+        {
+            return Unauthorized(new { message = "İstifadəçi tapılmadı." });
+        }
+
+        if (string.IsNullOrWhiteSpace(dto.NewPassword) || dto.NewPassword.Length < 6)
+        {
+            return BadRequest(new { message = "Yeni şifrə ən azı 6 simvoldan ibarət olmalıdır." });
+        }
+
+        // Verify either via 6-digit Gmail/Email OTP code OR current password
+        var verifiedByOtp = !string.IsNullOrWhiteSpace(dto.OtpCode) &&
+                            !string.IsNullOrWhiteSpace(user.PasswordResetCode) &&
+                            user.PasswordResetCode.Equals(dto.OtpCode.Trim(), StringComparison.OrdinalIgnoreCase) &&
+                            (!user.PasswordResetExpiresAtUtc.HasValue || DateTime.UtcNow <= user.PasswordResetExpiresAtUtc.Value);
+
+        var verifiedByCurrentPassword = !string.IsNullOrWhiteSpace(dto.CurrentPassword) &&
+                                        JwtTokenService.VerifyPassword(dto.CurrentPassword, user.PasswordHash, user.PasswordSalt);
+
+        if (!verifiedByOtp && !verifiedByCurrentPassword)
+        {
+            return BadRequest(new { message = "Cari şifrə və ya e-poçta (Gmail) göndərilən 6 rəqəmli təsdiq kodu yanlışdır." });
+        }
+
+        var (hash, salt) = JwtTokenService.HashPassword(dto.NewPassword);
+        user.PasswordHash = hash;
+        user.PasswordSalt = salt;
+        user.PasswordResetCode = null;
+        user.PasswordResetExpiresAtUtc = null;
+        user.IsEmailVerified = true;
+        _repository.UpdateUser(user);
+
+        var (token, expiresAt) = _jwtService.GenerateToken(user);
+
+        return Ok(new AuthResponseDto
+        {
+            Token = token,
+            ExpiresAtUtc = expiresAt,
+            User = VillaRepository.ToUserProfileDto(user),
+            RequiresEmailVerification = false,
+            EmailSenderAddress = _emailService.SenderEmail,
+            Message = "Şifrəniz uğurla yeniləndi!"
+        });
+    }
+
     [HttpGet("me")]
     public ActionResult<UserProfileDto> GetCurrentUser()
     {

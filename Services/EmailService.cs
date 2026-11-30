@@ -33,7 +33,7 @@ public class EmailService
     public string SenderEmail =>
         Environment.GetEnvironmentVariable("SMTP_FROM_EMAIL")
         ?? _config["EmailSettings:FromEmail"]
-        ?? "noreply@bagevim.az";
+        ?? "bagevim.az1@gmail.com";
 
     public string SenderName =>
         Environment.GetEnvironmentVariable("SMTP_FROM_NAME")

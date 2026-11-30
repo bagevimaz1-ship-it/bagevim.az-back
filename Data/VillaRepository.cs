@@ -12,6 +12,7 @@ public class VillaRepository
     private readonly List<UserAccount> _users = new();
     private readonly List<VillaReview> _reviews = new();
 
+    private readonly string _villasFilePath;
     private readonly string _bookingsFilePath;
     private readonly string _usersFilePath;
     private readonly string _reviewsFilePath;
@@ -21,15 +22,16 @@ public class VillaRepository
     {
         var dataDir = Path.Combine(env.ContentRootPath, "App_Data");
         Directory.CreateDirectory(dataDir);
+        _villasFilePath = Path.Combine(dataDir, "villas.json");
         _bookingsFilePath = Path.Combine(dataDir, "bookings.json");
         _usersFilePath = Path.Combine(dataDir, "users.json");
         _reviewsFilePath = Path.Combine(dataDir, "reviews.json");
 
         var (seededUsers, seededVillas) = SampleDataSeeder.GenerateSeededUsersAndVillas();
-        _villas = seededVillas;
+        _villas = new List<Villa>();
 
         LoadFromDisk();
-        EnsureSeededUsersBookingsAndReviews(seededUsers);
+        EnsureSeededUsersBookingsAndReviews(seededUsers, seededVillas);
     }
 
     // =========================================================================
@@ -145,6 +147,7 @@ public class VillaRepository
             }
 
             _villas.Insert(0, villa);
+            SaveVillasToDisk();
             return villa;
         }
     }
@@ -253,6 +256,7 @@ public class VillaRepository
             villa.IsKupcaVerified = true;
             villa.KupcaStatus = "Verified";
             villa.KupcaVerifiedAtUtc = DateTime.UtcNow;
+            SaveVillasToDisk();
 
             return new KupcaCheckResultDto
             {
@@ -295,7 +299,14 @@ public class VillaRepository
             if (!string.IsNullOrWhiteSpace(updated.Description)) existing.Description = updated.Description.Trim();
             if (!string.IsNullOrWhiteSpace(updated.HostName)) existing.HostName = updated.HostName.Trim();
             if (!string.IsNullOrWhiteSpace(updated.HostPhone)) existing.HostPhone = updated.HostPhone.Trim();
+            if (!string.IsNullOrWhiteSpace(updated.KupcaCode) &&
+                AzerbaijaniKupcaValidator.TryNormalize(updated.KupcaCode, out var normKupca, out _))
+            {
+                existing.KupcaCode = normKupca;
+                existing.IsKupcaVerified = true;
+            }
 
+            SaveVillasToDisk();
             return existing;
         }
     }
@@ -306,7 +317,9 @@ public class VillaRepository
         {
             var existing = GetVillaById(id);
             if (existing == null) return false;
-            return _villas.Remove(existing);
+            var removed = _villas.Remove(existing);
+            if (removed) SaveVillasToDisk();
+            return removed;
         }
     }
 
@@ -317,6 +330,7 @@ public class VillaRepository
             var existing = GetVillaById(id);
             if (existing == null) return null;
             existing.Featured = !existing.Featured;
+            SaveVillasToDisk();
             return existing;
         }
     }
@@ -328,6 +342,7 @@ public class VillaRepository
             var existing = GetVillaById(id);
             if (existing == null) return null;
             existing.IsApproved = !existing.IsApproved;
+            SaveVillasToDisk();
             return existing;
         }
     }
@@ -832,6 +847,7 @@ public class VillaRepository
             {
                 villa.ReviewsCount += 1;
                 villa.Rating = Math.Round(((villa.Rating * (villa.ReviewsCount - 1)) + rating) / villa.ReviewsCount, 2);
+                SaveVillasToDisk();
             }
 
             SaveReviewsToDisk();
@@ -844,6 +860,16 @@ public class VillaRepository
     // =========================================================================
     private void LoadFromDisk()
     {
+        try
+        {
+            if (File.Exists(_villasFilePath))
+            {
+                var loaded = JsonSerializer.Deserialize<List<Villa>>(File.ReadAllText(_villasFilePath));
+                if (loaded != null && loaded.Count > 0) _villas.AddRange(loaded);
+            }
+        }
+        catch { }
+
         try
         {
             if (File.Exists(_bookingsFilePath))
@@ -875,10 +901,24 @@ public class VillaRepository
         catch { }
     }
 
-    private void EnsureSeededUsersBookingsAndReviews(List<UserAccount> seededUsers)
+    private void EnsureSeededUsersBookingsAndReviews(List<UserAccount> seededUsers, List<Villa> seededVillas)
     {
         lock (_lock)
         {
+            var addedVilla = false;
+            foreach (var sv in seededVillas)
+            {
+                if (!_villas.Any(v => v.Id.Equals(sv.Id, StringComparison.OrdinalIgnoreCase)))
+                {
+                    _villas.Add(sv);
+                    addedVilla = true;
+                }
+            }
+            if (addedVilla)
+            {
+                SaveVillasToDisk();
+            }
+
             var addedUser = false;
             foreach (var su in seededUsers)
             {
@@ -893,6 +933,86 @@ public class VillaRepository
             if (addedUser)
             {
                 SaveUsersToDisk();
+            }
+
+            if (_bookings.Count == 0)
+            {
+                _bookings.AddRange(
+                [
+                    new BookingRequest
+                    {
+                        Id = "BRN-104201",
+                        UserId = "CST-01",
+                        UserEmail = "aysel.mammadli@mail.az",
+                        VillaId = "qbl-01",
+                        VillaTitle = "Qəbələ Tufandağ Chalet & Spa Villa",
+                        HostId = "HST-01",
+                        HostName = "Elşən Məmmədov",
+                        Region = "Qəbələ",
+                        CheckInDate = DateTime.UtcNow.AddDays(5).ToString("yyyy-MM-dd"),
+                        CheckOutDate = DateTime.UtcNow.AddDays(8).ToString("yyyy-MM-dd"),
+                        Guests = "4-6 nəfər",
+                        CustomerName = "Aysel Məmmədli",
+                        CustomerPhone = "+994503116001",
+                        CustomerPhoneFormatted = "+994 (50) 311-60-01",
+                        NightsCount = 3,
+                        DiscountAzn = 52.5m,
+                        TotalPriceAzn = 997.5m,
+                        DepositAmountAzn = 199.5m,
+                        PaymentMethod = "Deposit20Card",
+                        CreatedAtUtc = DateTime.UtcNow.AddDays(-2),
+                        Status = "Confirmed"
+                    },
+                    new BookingRequest
+                    {
+                        Id = "BRN-104202",
+                        UserId = "CST-02",
+                        UserEmail = "nargiz.aliyeva@mail.az",
+                        VillaId = "bak-03",
+                        VillaTitle = "Mərdəkan Infinity Oasis Villa",
+                        HostId = "HST-03",
+                        HostName = "Rəşad Həsənov",
+                        Region = "Bakı",
+                        CheckInDate = DateTime.UtcNow.AddDays(10).ToString("yyyy-MM-dd"),
+                        CheckOutDate = DateTime.UtcNow.AddDays(14).ToString("yyyy-MM-dd"),
+                        Guests = "7-10 nəfər",
+                        CustomerName = "Nərgiz Əliyeva",
+                        CustomerPhone = "+994553126002",
+                        CustomerPhoneFormatted = "+994 (55) 312-60-02",
+                        NightsCount = 4,
+                        DiscountAzn = 90m,
+                        TotalPriceAzn = 1710m,
+                        DepositAmountAzn = 342m,
+                        PaymentMethod = "Deposit20Card",
+                        CreatedAtUtc = DateTime.UtcNow.AddDays(-1),
+                        Status = "Confirmed"
+                    },
+                    new BookingRequest
+                    {
+                        Id = "BRN-104203",
+                        UserId = "CST-11",
+                        UserEmail = "rovshan.nasibov@mail.az",
+                        VillaId = "qub-02",
+                        VillaTitle = "Quba Qəçrəş Forest River Residence",
+                        HostId = "HST-02",
+                        HostName = "Vüqar Əliyev",
+                        Region = "Quba",
+                        CheckInDate = DateTime.UtcNow.AddDays(7).ToString("yyyy-MM-dd"),
+                        CheckOutDate = DateTime.UtcNow.AddDays(9).ToString("yyyy-MM-dd"),
+                        Guests = "4-6 nəfər",
+                        CustomerName = "Rövşən Nəsibov",
+                        CustomerPhone = "+994503216011",
+                        CustomerPhoneFormatted = "+994 (50) 321-60-11",
+                        NightsCount = 2,
+                        DiscountAzn = 0m,
+                        TotalPriceAzn = 640m,
+                        DepositAmountAzn = 128m,
+                        PaymentMethod = "OnSiteCash",
+                        CreatedAtUtc = DateTime.UtcNow.AddHours(-12),
+                        Status = "Confirmed"
+                    }
+                ]);
+                SaveBookingsToDisk();
             }
 
             if (_reviews.Count == 0)
@@ -935,6 +1055,16 @@ public class VillaRepository
                 SaveReviewsToDisk();
             }
         }
+    }
+
+    private void SaveVillasToDisk()
+    {
+        try
+        {
+            var json = JsonSerializer.Serialize(_villas, new JsonSerializerOptions { WriteIndented = true });
+            File.WriteAllText(_villasFilePath, json);
+        }
+        catch { }
     }
 
     private void SaveBookingsToDisk()
