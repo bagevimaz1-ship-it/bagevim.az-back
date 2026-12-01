@@ -124,6 +124,7 @@ app.MapGet("/api/health", (VillaRepository repo, EmailService emailSvc) => Resul
     customersCount = repo.GetAllCustomers().Count,
     bookingsCount = repo.GetAllBookings().Count,
     emailSender = emailSvc.SenderEmail,
+    emailProvider = emailSvc.ActiveProvider,
     liveSmtpEnabled = emailSvc.IsLiveSmtpConfigured
 }));
 

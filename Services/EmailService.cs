@@ -1,19 +1,27 @@
 using System.Net;
+using System.Net.Http.Headers;
 using System.Net.Mail;
+using System.Text;
 using System.Text.Json;
 using Bagevim.Api.Models;
 
 namespace Bagevim.Api.Services;
 
 /// <summary>
-/// Handles sending 6-digit OTP verification codes and booking notifications from bagevim.az official email
-/// (e.g., noreply@bagevim.az or info@bagevim.az).
-/// - When SMTP credentials (SMTP_HOST, SMTP_USER, SMTP_PASS) are configured, sends real emails via SMTP.
-/// - When SMTP is not yet configured, stores the outgoing email in App_Data/outbox_emails.json and returns
-///   the verification code in sandbox preview mode so everything works 100% end-to-end without failing.
+/// Handles sending 6-digit OTP verification codes and booking notifications from bagevim.az.
+/// Priority order:
+/// 1. Brevo HTTPS API (BREVO_API_KEY) — works on Render Free tier (port 443) and supports Gmail sender.
+/// 2. Resend HTTPS API (RESEND_API_KEY) — works on Render Free tier (port 443).
+/// 3. Classic SMTP (SMTP_HOST, SMTP_USER, SMTP_PASS) — works locally and on paid hosting where port 587 is open.
+/// 4. SandboxQueue fallback — stores outgoing emails in App_Data/outbox_emails.json.
 /// </summary>
 public class EmailService
 {
+    private static readonly HttpClient _httpClient = new()
+    {
+        Timeout = TimeSpan.FromSeconds(15)
+    };
+
     private readonly IConfiguration _config;
     private readonly ILogger<EmailService> _logger;
     private readonly string _outboxFilePath;
@@ -31,27 +39,55 @@ public class EmailService
     }
 
     public string SenderEmail =>
-        Environment.GetEnvironmentVariable("SMTP_FROM_EMAIL")
-        ?? _config["EmailSettings:FromEmail"]
+        FirstNonEmpty(
+            Environment.GetEnvironmentVariable("SMTP_FROM_EMAIL"),
+            Environment.GetEnvironmentVariable("EMAIL_FROM"),
+            _config["EmailSettings:FromEmail"])
         ?? "bagevim.az1@gmail.com";
 
     public string SenderName =>
-        Environment.GetEnvironmentVariable("SMTP_FROM_NAME")
-        ?? _config["EmailSettings:FromName"]
+        FirstNonEmpty(
+            Environment.GetEnvironmentVariable("SMTP_FROM_NAME"),
+            Environment.GetEnvironmentVariable("EMAIL_FROM_NAME"),
+            _config["EmailSettings:FromName"])
         ?? "bagevim.az — Azərbaycanın Bağ Evləri";
 
-    public bool IsLiveSmtpConfigured
+    private string? BrevoApiKey =>
+        FirstNonEmpty(
+            Environment.GetEnvironmentVariable("BREVO_API_KEY"),
+            _config["EmailSettings:BrevoApiKey"]);
+
+    private string? ResendApiKey =>
+        FirstNonEmpty(
+            Environment.GetEnvironmentVariable("RESEND_API_KEY"),
+            _config["EmailSettings:ResendApiKey"]);
+
+    private bool IsBrevoConfigured => !string.IsNullOrWhiteSpace(BrevoApiKey);
+    private bool IsResendConfigured => !string.IsNullOrWhiteSpace(ResendApiKey);
+
+    private bool IsRawSmtpConfigured
     {
         get
         {
-            var host = Environment.GetEnvironmentVariable("SMTP_HOST") ?? _config["EmailSettings:SmtpHost"];
-            var user = Environment.GetEnvironmentVariable("SMTP_USER") ?? _config["EmailSettings:SmtpUser"];
-            var pass = Environment.GetEnvironmentVariable("SMTP_PASS") ?? _config["EmailSettings:SmtpPass"];
+            var host = FirstNonEmpty(Environment.GetEnvironmentVariable("SMTP_HOST"), _config["EmailSettings:SmtpHost"]);
+            var user = FirstNonEmpty(Environment.GetEnvironmentVariable("SMTP_USER"), _config["EmailSettings:SmtpUser"]);
+            var pass = FirstNonEmpty(Environment.GetEnvironmentVariable("SMTP_PASS"), _config["EmailSettings:SmtpPass"]);
             return !string.IsNullOrWhiteSpace(host) &&
                    !string.IsNullOrWhiteSpace(user) &&
                    !string.IsNullOrWhiteSpace(pass);
         }
     }
+
+    public bool IsLiveSmtpConfigured => IsBrevoConfigured || IsResendConfigured || IsRawSmtpConfigured;
+
+    public string ActiveProvider =>
+        IsBrevoConfigured ? "BrevoHttpsApi" :
+        IsResendConfigured ? "ResendHttpsApi" :
+        IsRawSmtpConfigured ? "LiveSmtp" :
+        "SandboxQueue";
+
+    private static string? FirstNonEmpty(params string?[] values) =>
+        values.FirstOrDefault(v => !string.IsNullOrWhiteSpace(v))?.Trim();
 
     public async Task<OutgoingEmailLog> SendVerificationCodeAsync(string toEmail, string fullName, string code, string purpose = "Hesab Təsdiqi")
     {
@@ -86,16 +122,48 @@ public class EmailService
             SentAtUtc = DateTime.UtcNow
         };
 
-        if (IsLiveSmtpConfigured)
+        if (IsBrevoConfigured)
         {
             try
             {
-                var host = Environment.GetEnvironmentVariable("SMTP_HOST") ?? _config["EmailSettings:SmtpHost"]!;
-                var portStr = Environment.GetEnvironmentVariable("SMTP_PORT") ?? _config["EmailSettings:SmtpPort"] ?? "587";
-                var user = Environment.GetEnvironmentVariable("SMTP_USER") ?? _config["EmailSettings:SmtpUser"]!;
-                var pass = Environment.GetEnvironmentVariable("SMTP_PASS") ?? _config["EmailSettings:SmtpPass"]!;
+                await SendViaBrevoAsync(toEmail, fullName, subject, htmlBody);
+                emailLog.SentViaSmtp = true;
+                emailLog.DeliveryMode = "BrevoHttpsApi";
+                _logger.LogInformation("Verification email sent via Brevo HTTPS API from {From} to {To}", SenderEmail, toEmail);
+            }
+            catch (Exception ex)
+            {
+                _logger.LogWarning(ex, "Brevo HTTPS API send failed; falling back to SandboxQueue for {To}", toEmail);
+                emailLog.SentViaSmtp = false;
+                emailLog.DeliveryMode = $"SandboxQueue (Brevo Error: {ex.Message})";
+            }
+        }
+        else if (IsResendConfigured)
+        {
+            try
+            {
+                await SendViaResendAsync(toEmail, subject, htmlBody);
+                emailLog.SentViaSmtp = true;
+                emailLog.DeliveryMode = "ResendHttpsApi";
+                _logger.LogInformation("Verification email sent via Resend HTTPS API from {From} to {To}", SenderEmail, toEmail);
+            }
+            catch (Exception ex)
+            {
+                _logger.LogWarning(ex, "Resend HTTPS API send failed; falling back to SandboxQueue for {To}", toEmail);
+                emailLog.SentViaSmtp = false;
+                emailLog.DeliveryMode = $"SandboxQueue (Resend Error: {ex.Message})";
+            }
+        }
+        else if (IsRawSmtpConfigured)
+        {
+            try
+            {
+                var host = FirstNonEmpty(Environment.GetEnvironmentVariable("SMTP_HOST"), _config["EmailSettings:SmtpHost"])!;
+                var portStr = FirstNonEmpty(Environment.GetEnvironmentVariable("SMTP_PORT"), _config["EmailSettings:SmtpPort"]) ?? "587";
+                var user = FirstNonEmpty(Environment.GetEnvironmentVariable("SMTP_USER"), _config["EmailSettings:SmtpUser"])!;
+                var pass = FirstNonEmpty(Environment.GetEnvironmentVariable("SMTP_PASS"), _config["EmailSettings:SmtpPass"])!;
                 var enableSsl = !string.Equals(
-                    Environment.GetEnvironmentVariable("SMTP_SSL") ?? _config["EmailSettings:EnableSsl"] ?? "true",
+                    FirstNonEmpty(Environment.GetEnvironmentVariable("SMTP_SSL"), _config["EmailSettings:EnableSsl"]) ?? "true",
                     "false",
                     StringComparison.OrdinalIgnoreCase);
 
@@ -133,7 +201,7 @@ public class EmailService
         else
         {
             emailLog.SentViaSmtp = false;
-            emailLog.DeliveryMode = "SandboxQueue (Ready for @bagevim.az SMTP)";
+            emailLog.DeliveryMode = "SandboxQueue (Ready for Brevo/Resend/SMTP)";
             _logger.LogInformation(
                 "[BAGEVIM.AZ MAIL QUEUE] From: {From} -> To: {To} | OTP Code: {Code}",
                 SenderEmail, toEmail, code);
@@ -157,6 +225,51 @@ public class EmailService
         lock (_lock)
         {
             return _outbox.ToList();
+        }
+    }
+
+    private async Task SendViaBrevoAsync(string toEmail, string toName, string subject, string htmlBody)
+    {
+        using var request = new HttpRequestMessage(HttpMethod.Post, "https://api.brevo.com/v3/smtp/email");
+        request.Headers.Accept.Add(new MediaTypeWithQualityHeaderValue("application/json"));
+        request.Headers.Add("api-key", BrevoApiKey!);
+
+        var payload = new
+        {
+            sender = new { name = SenderName, email = SenderEmail },
+            to = new[] { new { email = toEmail, name = string.IsNullOrWhiteSpace(toName) ? toEmail : toName } },
+            subject,
+            htmlContent = htmlBody
+        };
+
+        request.Content = new StringContent(JsonSerializer.Serialize(payload), Encoding.UTF8, "application/json");
+        using var response = await _httpClient.SendAsync(request);
+        if (!response.IsSuccessStatusCode)
+        {
+            var body = await response.Content.ReadAsStringAsync();
+            throw new HttpRequestException($"Brevo HTTP {(int)response.StatusCode}: {body}");
+        }
+    }
+
+    private async Task SendViaResendAsync(string toEmail, string subject, string htmlBody)
+    {
+        using var request = new HttpRequestMessage(HttpMethod.Post, "https://api.resend.com/emails");
+        request.Headers.Authorization = new AuthenticationHeaderValue("Bearer", ResendApiKey!);
+
+        var payload = new
+        {
+            from = $"{SenderName} <{SenderEmail}>",
+            to = new[] { toEmail },
+            subject,
+            html = htmlBody
+        };
+
+        request.Content = new StringContent(JsonSerializer.Serialize(payload), Encoding.UTF8, "application/json");
+        using var response = await _httpClient.SendAsync(request);
+        if (!response.IsSuccessStatusCode)
+        {
+            var body = await response.Content.ReadAsStringAsync();
+            throw new HttpRequestException($"Resend HTTP {(int)response.StatusCode}: {body}");
         }
     }
 
