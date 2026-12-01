@@ -11,16 +11,37 @@ public class AdminController : ControllerBase
 {
     private readonly VillaRepository _repository;
     private readonly EmailService _emailService;
+    private readonly JwtTokenService _jwtService;
 
-    public AdminController(VillaRepository repository, EmailService emailService)
+    public AdminController(VillaRepository repository, EmailService emailService, JwtTokenService jwtService)
     {
         _repository = repository;
         _emailService = emailService;
+        _jwtService = jwtService;
+    }
+
+    private ActionResult? EnsureAdmin()
+    {
+        var userId = _jwtService.ValidateTokenAndGetUserId(Request.Headers.Authorization.ToString());
+        if (string.IsNullOrWhiteSpace(userId))
+        {
+            return Unauthorized(new { message = "Admin girişi tələb olunur." });
+        }
+
+        var user = _repository.GetUserById(userId);
+        if (user == null || !user.Role.Equals("Admin", StringComparison.OrdinalIgnoreCase))
+        {
+            return StatusCode(403, new { message = "Bu əməliyyat üçün Admin səlahiyyəti tələb olunur." });
+        }
+
+        return null;
     }
 
     [HttpGet("stats")]
     public ActionResult GetPlatformStats()
     {
+        if (EnsureAdmin() is { } denied) return denied;
+
         var villas = _repository.GetAllVillas();
         var bookings = _repository.GetAllBookings();
         var users = _repository.GetAllUsers();
@@ -47,6 +68,7 @@ public class AdminController : ControllerBase
             {
                 senderEmail = _emailService.SenderEmail,
                 senderName = _emailService.SenderName,
+                provider = _emailService.ActiveProvider,
                 isLiveSmtpConfigured = _emailService.IsLiveSmtpConfigured,
                 totalEmailsQueuedOrSent = emails.Count
             },
@@ -59,6 +81,7 @@ public class AdminController : ControllerBase
     [HttpGet("users")]
     public ActionResult<IEnumerable<UserProfileDto>> GetAllUsers()
     {
+        if (EnsureAdmin() is { } denied) return denied;
         var users = _repository.GetAllUsers().Select(VillaRepository.ToUserProfileDto);
         return Ok(users);
     }
@@ -66,12 +89,14 @@ public class AdminController : ControllerBase
     [HttpGet("bookings")]
     public ActionResult<IEnumerable<BookingRequest>> GetAllBookings()
     {
+        if (EnsureAdmin() is { } denied) return denied;
         return Ok(_repository.GetAllBookings());
     }
 
     [HttpPatch("villas/{id}/toggle-featured")]
     public ActionResult<Villa> ToggleFeatured(string id)
     {
+        if (EnsureAdmin() is { } denied) return denied;
         var updated = _repository.ToggleVillaFeatured(id);
         if (updated == null)
         {
@@ -83,6 +108,7 @@ public class AdminController : ControllerBase
     [HttpPatch("villas/{id}/toggle-approval")]
     public ActionResult<Villa> ToggleApproval(string id)
     {
+        if (EnsureAdmin() is { } denied) return denied;
         var updated = _repository.ToggleVillaApproval(id);
         if (updated == null)
         {
@@ -94,11 +120,12 @@ public class AdminController : ControllerBase
     [HttpGet("outbox-emails")]
     public ActionResult GetOutboxEmails()
     {
+        if (EnsureAdmin() is { } denied) return denied;
         return Ok(new
         {
             senderEmail = _emailService.SenderEmail,
+            provider = _emailService.ActiveProvider,
             isLiveSmtpConfigured = _emailService.IsLiveSmtpConfigured,
-            note = "bagevim.az SMTP qoşulana qədər göndərilən bütün təsdiq kodları (OTP) həm burada, həm də API cavabında saxlanılır.",
             emails = _emailService.GetRecentOutboxEmails()
         });
     }

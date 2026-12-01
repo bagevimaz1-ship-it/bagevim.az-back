@@ -9,12 +9,27 @@ public class JwtTokenService
 {
     private readonly byte[] _secretKey;
 
-    public JwtTokenService(IConfiguration config)
+    public JwtTokenService(IConfiguration config, IHostEnvironment? env = null)
     {
-        var secret = Environment.GetEnvironmentVariable("JWT_SECRET")
-                     ?? config["Jwt:Secret"]
-                     ?? "BagevimAz_SuperSecret_Production_SigningKey_2026_!@#994";
-        _secretKey = Encoding.UTF8.GetBytes(secret);
+        var envSecret = Environment.GetEnvironmentVariable("JWT_SECRET");
+        var cfgSecret = config["Jwt:Secret"];
+
+        if (!string.IsNullOrWhiteSpace(envSecret) && envSecret.Length >= 24)
+        {
+            _secretKey = Encoding.UTF8.GetBytes(envSecret);
+        }
+        else if (env?.IsProduction() == true)
+        {
+            // Never fall back to a hardcoded source-code secret in production
+            _secretKey = RandomNumberGenerator.GetBytes(32);
+        }
+        else
+        {
+            var fallback = !string.IsNullOrWhiteSpace(cfgSecret)
+                ? cfgSecret
+                : "BagevimAz_DevOnly_SigningKey_ChangeInProd_2026";
+            _secretKey = Encoding.UTF8.GetBytes(fallback);
+        }
     }
 
     public (string Token, DateTime ExpiresAtUtc) GenerateToken(UserAccount user)
@@ -63,17 +78,29 @@ public class JwtTokenService
 
         try
         {
+            // Enforce strict HS256 algorithm check (blocks alg:none / algorithm confusion)
+            var headerBytes = Base64UrlDecode(parts[0]);
+            using var headerDoc = JsonDocument.Parse(headerBytes);
+            if (!headerDoc.RootElement.TryGetProperty("alg", out var algProp) ||
+                !string.Equals(algProp.GetString(), "HS256", StringComparison.Ordinal))
+            {
+                return null;
+            }
+
             var payloadBytes = Base64UrlDecode(parts[1]);
             using var doc = JsonDocument.Parse(payloadBytes);
             var root = doc.RootElement;
 
-            if (root.TryGetProperty("exp", out var expProp))
+            // Require exp claim on every token
+            if (!root.TryGetProperty("exp", out var expProp))
             {
-                var expUnix = expProp.GetInt64();
-                if (DateTimeOffset.UtcNow.ToUnixTimeSeconds() > expUnix)
-                {
-                    return null; // Token expired
-                }
+                return null;
+            }
+
+            var expUnix = expProp.GetInt64();
+            if (DateTimeOffset.UtcNow.ToUnixTimeSeconds() > expUnix)
+            {
+                return null; // Token expired
             }
 
             return root.TryGetProperty("sub", out var subProp) ? subProp.GetString() : null;
@@ -82,6 +109,14 @@ public class JwtTokenService
         {
             return null;
         }
+    }
+
+    public static bool FixedTimeEqualsString(string? a, string? b)
+    {
+        if (string.IsNullOrEmpty(a) || string.IsNullOrEmpty(b)) return false;
+        var aBytes = Encoding.UTF8.GetBytes(a);
+        var bBytes = Encoding.UTF8.GetBytes(b);
+        return CryptographicOperations.FixedTimeEquals(aBytes, bBytes);
     }
 
     public static (string Hash, string Salt) HashPassword(string password)

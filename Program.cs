@@ -1,12 +1,21 @@
 using System.Text.Json;
+using System.Threading.RateLimiting;
 using Bagevim.Api.Data;
 using Bagevim.Api.Services;
+using Microsoft.AspNetCore.HttpOverrides;
 
 var builder = WebApplication.CreateBuilder(args);
 
 // Configure dynamic PORT binding for Render (Render injects PORT environment variable)
 var port = Environment.GetEnvironmentVariable("PORT") ?? "5000";
 builder.WebHost.UseUrls($"http://0.0.0.0:{port}");
+
+// Harden Kestrel: hide Server header & cap request payload size to 1 MB against DoS
+builder.WebHost.ConfigureKestrel(options =>
+{
+    options.AddServerHeader = false;
+    options.Limits.MaxRequestBodySize = 1_048_576;
+});
 
 // Register core backend services
 builder.Services.AddSingleton<VillaRepository>();
@@ -19,16 +28,104 @@ builder.Services.AddControllers()
         options.JsonSerializerOptions.PropertyNamingPolicy = JsonNamingPolicy.CamelCase;
     });
 
-// Configure CORS so Vercel frontend & local Vite dev server can communicate seamlessly
+// Trust Render's reverse proxy X-Forwarded-For / X-Forwarded-Proto headers so rate limiting tracks real client IPs
+builder.Services.Configure<ForwardedHeadersOptions>(options =>
+{
+    options.ForwardedHeaders = ForwardedHeaders.XForwardedFor | ForwardedHeaders.XForwardedProto;
+    options.KnownIPNetworks.Clear();
+    options.KnownProxies.Clear();
+});
+
+// Per-IP Rate Limiting to block brute-force login, OTP guessing, email flooding & DoS
+builder.Services.AddRateLimiter(options =>
+{
+    options.RejectionStatusCode = StatusCodes.Status429TooManyRequests;
+    options.OnRejected = async (context, token) =>
+    {
+        context.HttpContext.Response.ContentType = "application/json; charset=utf-8";
+        await context.HttpContext.Response.WriteAsync(
+            JsonSerializer.Serialize(new
+            {
+                message = "Çox sayda sorğu göndərildi. Təhlükəsizlik üçün 1 dəqiqə gözləyib yenidən cəhd edin."
+            }),
+            token);
+    };
+
+    options.GlobalLimiter = PartitionedRateLimiter.Create<HttpContext, string>(httpContext =>
+    {
+        var ip = httpContext.Connection.RemoteIpAddress?.ToString() ?? "unknown";
+        var path = httpContext.Request.Path.Value ?? string.Empty;
+
+        // Strict limit on authentication & OTP endpoints (15 req/min per IP)
+        if (path.StartsWith("/api/auth/", StringComparison.OrdinalIgnoreCase))
+        {
+            return RateLimitPartition.GetFixedWindowLimiter(
+                partitionKey: $"auth:{ip}",
+                factory: _ => new FixedWindowRateLimiterOptions
+                {
+                    PermitLimit = 15,
+                    Window = TimeSpan.FromMinutes(1),
+                    QueueLimit = 0,
+                    AutoReplenishment = true
+                });
+        }
+
+        // Strict limit on write operations (bookings, reviews, villa mutations) (25 req/min per IP)
+        if (!HttpMethods.IsGet(httpContext.Request.Method) && !HttpMethods.IsOptions(httpContext.Request.Method))
+        {
+            return RateLimitPartition.GetFixedWindowLimiter(
+                partitionKey: $"write:{ip}",
+                factory: _ => new FixedWindowRateLimiterOptions
+                {
+                    PermitLimit = 25,
+                    Window = TimeSpan.FromMinutes(1),
+                    QueueLimit = 0,
+                    AutoReplenishment = true
+                });
+        }
+
+        // General read rate limit (120 req/min per IP)
+        return RateLimitPartition.GetFixedWindowLimiter(
+            partitionKey: $"read:{ip}",
+            factory: _ => new FixedWindowRateLimiterOptions
+            {
+                PermitLimit = 120,
+                Window = TimeSpan.FromMinutes(1),
+                QueueLimit = 0,
+                AutoReplenishment = true
+            });
+    });
+});
+
+// Strict CORS whitelist (blocks arbitrary third-party *.vercel.app / *.onrender.com sites)
 builder.Services.AddCors(options =>
 {
     options.AddPolicy("FrontendPolicy", policy =>
     {
-        var allowedOrigins = builder.Configuration
-            .GetSection("AllowedOrigins")
-            .Get<string[]>() ?? [];
+        var configuredOrigins = new HashSet<string>(
+            builder.Configuration.GetSection("AllowedOrigins").Get<string[]>() ?? [],
+            StringComparer.OrdinalIgnoreCase);
+
+        // Known official production frontend origins
+        configuredOrigins.Add("https://front-zeta-liard.vercel.app");
+        configuredOrigins.Add("https://bagevim-az-front.onrender.com");
+        configuredOrigins.Add("https://bagevim.az");
+        configuredOrigins.Add("https://www.bagevim.az");
 
         var frontendUrlEnv = Environment.GetEnvironmentVariable("FRONTEND_URL");
+        if (!string.IsNullOrWhiteSpace(frontendUrlEnv))
+        {
+            configuredOrigins.Add(frontendUrlEnv.Trim().TrimEnd('/'));
+        }
+
+        var extraOriginsEnv = Environment.GetEnvironmentVariable("ALLOWED_ORIGINS");
+        if (!string.IsNullOrWhiteSpace(extraOriginsEnv))
+        {
+            foreach (var item in extraOriginsEnv.Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries))
+            {
+                configuredOrigins.Add(item.TrimEnd('/'));
+            }
+        }
 
         policy
             .SetIsOriginAllowed(origin =>
@@ -36,83 +133,72 @@ builder.Services.AddCors(options =>
                 if (string.IsNullOrWhiteSpace(origin)) return false;
                 if (!Uri.TryCreate(origin, UriKind.Absolute, out var uri)) return false;
 
-                // Allow localhost for development
-                if (uri.Host.Equals("localhost", StringComparison.OrdinalIgnoreCase) ||
+                // Allow localhost (dev) and native Capacitor / Ionic WebView origins for iOS & Android apps
+                if (uri.Scheme.Equals("capacitor", StringComparison.OrdinalIgnoreCase) ||
+                    uri.Scheme.Equals("ionic", StringComparison.OrdinalIgnoreCase) ||
+                    uri.Host.Equals("localhost", StringComparison.OrdinalIgnoreCase) ||
                     uri.Host.Equals("127.0.0.1", StringComparison.OrdinalIgnoreCase))
                 {
                     return true;
                 }
 
-                // Allow Vercel deployments (*.vercel.app), Render (*.onrender.com), and bagevim.az domains
-                if (uri.Host.EndsWith(".vercel.app", StringComparison.OrdinalIgnoreCase) ||
-                    uri.Host.EndsWith(".onrender.com", StringComparison.OrdinalIgnoreCase) ||
-                    uri.Host.EndsWith("bagevim.az", StringComparison.OrdinalIgnoreCase))
+                // Allow official bagevim.az domains over HTTPS
+                if (uri.Scheme.Equals("https", StringComparison.OrdinalIgnoreCase) &&
+                    (uri.Host.Equals("bagevim.az", StringComparison.OrdinalIgnoreCase) ||
+                     uri.Host.EndsWith(".bagevim.az", StringComparison.OrdinalIgnoreCase)))
                 {
                     return true;
                 }
 
-                // Allow explicitly configured FRONTEND_URL or AllowedOrigins
-                if (!string.IsNullOrWhiteSpace(frontendUrlEnv) &&
-                    origin.TrimEnd('/').Equals(frontendUrlEnv.TrimEnd('/'), StringComparison.OrdinalIgnoreCase))
-                {
-                    return true;
-                }
-
-                return allowedOrigins.Any(o =>
-                    origin.TrimEnd('/').Equals(o.TrimEnd('/'), StringComparison.OrdinalIgnoreCase));
+                // Exact match against configured origins
+                return configuredOrigins.Contains(origin.TrimEnd('/'));
             })
-            .AllowAnyHeader()
-            .AllowAnyMethod();
+            .WithMethods("GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS")
+            .WithHeaders("Content-Type", "Authorization", "Accept");
     });
 });
 
 var app = builder.Build();
 
+app.UseForwardedHeaders();
+
+// Global HTTP security headers
+app.Use(async (context, next) =>
+{
+    var headers = context.Response.Headers;
+    headers["X-Content-Type-Options"] = "nosniff";
+    headers["X-Frame-Options"] = "DENY";
+    headers["Referrer-Policy"] = "strict-origin-when-cross-origin";
+    headers["Permissions-Policy"] = "camera=(), microphone=(), geolocation=()";
+    headers["Content-Security-Policy"] = "default-src 'none'; frame-ancestors 'none'";
+
+    if (app.Environment.IsProduction())
+    {
+        headers["Strict-Transport-Security"] = "max-age=31536000; includeSubDomains";
+    }
+
+    var path = context.Request.Path.Value ?? string.Empty;
+    if (path.StartsWith("/api/auth/", StringComparison.OrdinalIgnoreCase) ||
+        path.StartsWith("/api/admin/", StringComparison.OrdinalIgnoreCase))
+    {
+        headers["Cache-Control"] = "no-store, no-cache, must-revalidate";
+        headers["Pragma"] = "no-cache";
+    }
+
+    await next();
+});
+
 app.UseCors("FrontendPolicy");
+app.UseRateLimiter();
 
 app.MapControllers();
 
-// Health check & root info endpoints for Render health checks
-app.MapGet("/", (VillaRepository repo, EmailService emailService) => Results.Ok(new
+// Minimal root & health endpoints (no internal endpoint enumeration or PII disclosure)
+app.MapGet("/", () => Results.Ok(new
 {
-    service = "bagevim.az C# Backend API",
+    service = "bagevim.az API",
     status = "online",
-    version = "2.1.0",
-    emailSender = emailService.SenderEmail,
-    smtpMode = emailService.IsLiveSmtpConfigured ? "LiveSmtp" : "SandboxQueue (Ready for @bagevim.az)",
-    seededCounts = new
-    {
-        hosts = repo.GetAllHostsWithVillas().Count,
-        customers = repo.GetAllCustomers().Count,
-        villas = repo.GetAllVillas().Count
-    },
-    endpoints = new[]
-    {
-        "GET   /api/health",
-        "GET   /api/hosts                  (List all 30 Hosts / Sahibkarlar & their 1-2 villas)",
-        "GET   /api/hosts/{id}             (Get Host portfolio & owned villas)",
-        "GET   /api/customers              (List all 30 sample Customers / Müştərilər)",
-        "POST  /api/auth/register          (AZ phone + Email required, sends 6-digit OTP)",
-        "POST  /api/auth/login             (Login with Email or +994 mobile number)",
-        "POST  /api/auth/verify-email      (Verify 6-digit OTP code sent to email)",
-        "POST  /api/auth/resend-code       (Resend 6-digit OTP code)",
-        "POST  /api/auth/forgot-password   (Send password reset OTP code)",
-        "POST  /api/auth/reset-password    (Reset password with OTP code)",
-        "GET   /api/auth/me                (Get current authenticated user profile)",
-        "GET   /api/favorites              (Get user's favorite villas)",
-        "POST  /api/favorites/{villaId}    (Toggle favorite villa)",
-        "GET   /api/villas                 (List & filter all 45 villas, supports ?hostId=HST-01)",
-        "GET   /api/villas/{id}            (Get villa details & Host contact info)",
-        "POST  /api/villas                 (Create new villa)",
-        "GET   /api/villas/{id}/reviews    (Get reviews for villa)",
-        "POST  /api/villas/{id}/reviews    (Post review for villa)",
-        "GET   /api/regions                (List Azerbaijan regions & villa counts)",
-        "GET   /api/bookings               (List all bookings)",
-        "GET   /api/bookings/my            (Get current user's or host's bookings)",
-        "POST  /api/bookings               (Create booking with AZ phone validation)",
-        "GET   /api/admin/stats            (Platform statistics & email config)",
-        "GET   /api/admin/outbox-emails    (Inspect sent/queued @bagevim.az OTP emails)"
-    }
+    version = "2.2.0"
 }));
 
 app.MapGet("/api/health", (VillaRepository repo, EmailService emailSvc) => Results.Ok(new
@@ -120,10 +206,6 @@ app.MapGet("/api/health", (VillaRepository repo, EmailService emailSvc) => Resul
     status = "healthy",
     timestampUtc = DateTime.UtcNow,
     villasCount = repo.GetAllVillas().Count,
-    hostsCount = repo.GetAllHostsWithVillas().Count,
-    customersCount = repo.GetAllCustomers().Count,
-    bookingsCount = repo.GetAllBookings().Count,
-    emailSender = emailSvc.SenderEmail,
     emailProvider = emailSvc.ActiveProvider,
     liveSmtpEnabled = emailSvc.IsLiveSmtpConfigured
 }));

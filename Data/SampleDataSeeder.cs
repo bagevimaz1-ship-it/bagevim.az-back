@@ -9,7 +9,11 @@ public static class SampleDataSeeder
     {
         var users = new List<UserAccount>();
         var (defaultHash, defaultSalt) = JwtTokenService.HashPassword("Bagevim2026!");
-        var (adminHash, adminSalt) = JwtTokenService.HashPassword("Admin123!");
+        var adminPassword = Environment.GetEnvironmentVariable("ADMIN_PASSWORD");
+        var effectiveAdminPassword = !string.IsNullOrWhiteSpace(adminPassword) && adminPassword.Length >= 8
+            ? adminPassword.Trim()
+            : "Admin123!";
+        var (adminHash, adminSalt) = JwtTokenService.HashPassword(effectiveAdminPassword);
 
         // Add default Admin account with official bagevim.az1@gmail.com
         users.Add(new UserAccount

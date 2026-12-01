@@ -21,6 +21,18 @@ public class BookingsController : ControllerBase
     [HttpGet]
     public ActionResult<IEnumerable<BookingRequest>> GetBookings()
     {
+        var userId = _jwtService.ValidateTokenAndGetUserId(Request.Headers.Authorization.ToString());
+        if (string.IsNullOrWhiteSpace(userId))
+        {
+            return Unauthorized(new { message = "Bütün bronları görmək üçün Admin girişi tələb olunur." });
+        }
+
+        var user = _repository.GetUserById(userId);
+        if (user == null || !user.Role.Equals("Admin", StringComparison.OrdinalIgnoreCase))
+        {
+            return StatusCode(403, new { message = "Bu əməliyyat üçün Admin səlahiyyəti tələb olunur." });
+        }
+
         return Ok(_repository.GetAllBookings());
     }
 
@@ -68,9 +80,14 @@ public class BookingsController : ControllerBase
     [HttpPost]
     public ActionResult<BookingRequest> CreateBooking([FromBody] CreateBookingDto dto)
     {
-        if (string.IsNullOrWhiteSpace(dto.CustomerName) || dto.CustomerName.Trim().Length < 2)
+        if (string.IsNullOrWhiteSpace(dto.CustomerName) || dto.CustomerName.Trim().Length < 2 || dto.CustomerName.Trim().Length > 100)
         {
-            return BadRequest(new { message = "Ad və soyad mütləq doldurulmalıdır." });
+            return BadRequest(new { message = "Ad və soyad 2-100 simvol arası olmalıdır." });
+        }
+
+        if (!string.IsNullOrWhiteSpace(dto.Notes) && dto.Notes.Length > 600)
+        {
+            dto.Notes = dto.Notes[..600];
         }
 
         if (!AzerbaijaniPhoneValidator.TryNormalize(dto.CustomerPhone, out var normalizedPhone, out var formattedPhone, out var phoneError))
@@ -85,14 +102,46 @@ public class BookingsController : ControllerBase
         return Created($"/api/bookings/{booking.Id}", booking);
     }
 
+    private static readonly HashSet<string> AllowedBookingStatuses = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "Pending", "Confirmed", "Cancelled", "Completed"
+    };
+
     [HttpPatch("{id}/status")]
     public ActionResult<BookingRequest> UpdateStatus(string id, [FromQuery] string status = "Confirmed")
     {
-        var updated = _repository.UpdateBookingStatus(id, status);
-        if (updated == null)
+        var userId = _jwtService.ValidateTokenAndGetUserId(Request.Headers.Authorization.ToString());
+        if (string.IsNullOrWhiteSpace(userId))
+        {
+            return Unauthorized(new { message = "Bron statusunu dəyişmək üçün hesabınıza daxil olun." });
+        }
+
+        var currentUser = _repository.GetUserById(userId);
+        if (currentUser == null)
+        {
+            return Unauthorized(new { message = "İstifadəçi tapılmadı." });
+        }
+
+        if (!AllowedBookingStatuses.Contains(status))
+        {
+            return BadRequest(new { message = "Etibarsız bron statusu." });
+        }
+
+        var existing = _repository.GetAllBookings().FirstOrDefault(b => b.Id.Equals(id, StringComparison.OrdinalIgnoreCase));
+        if (existing == null)
         {
             return NotFound(new { message = "Bron sorğusu tapılmadı." });
         }
+
+        var isAdmin = currentUser.Role.Equals("Admin", StringComparison.OrdinalIgnoreCase);
+        var isOwningHost = !string.IsNullOrWhiteSpace(existing.HostId) &&
+                           existing.HostId.Equals(currentUser.Id, StringComparison.OrdinalIgnoreCase);
+        if (!isAdmin && !isOwningHost)
+        {
+            return StatusCode(403, new { message = "Bron statusunu yalnız Admin və ya evin sahibi dəyişə bilər." });
+        }
+
+        var updated = _repository.UpdateBookingStatus(id, status);
         return Ok(updated);
     }
 }

@@ -27,12 +27,12 @@ public class AuthController : ControllerBase
     [HttpPost("register")]
     public async Task<ActionResult<AuthResponseDto>> Register([FromBody] RegisterRequestDto dto)
     {
-        if (string.IsNullOrWhiteSpace(dto.FullName) || dto.FullName.Trim().Length < 2)
+        if (string.IsNullOrWhiteSpace(dto.FullName) || dto.FullName.Trim().Length < 2 || dto.FullName.Trim().Length > 100)
         {
-            return BadRequest(new { message = "Ad və soyad ən azı 2 simvoldan ibarət olmalıdır." });
+            return BadRequest(new { message = "Ad və soyad 2-100 simvol arası olmalıdır." });
         }
 
-        if (!IsValidEmail(dto.Email, out var normalizedEmail))
+        if (dto.Email?.Length > 150 || !IsValidEmail(dto.Email ?? string.Empty, out var normalizedEmail))
         {
             return BadRequest(new { message = "Düzgün e-poçt ünvanı daxil edin (məs: ad@mail.az)." });
         }
@@ -42,9 +42,9 @@ public class AuthController : ControllerBase
             return BadRequest(new { message = phoneError });
         }
 
-        if (string.IsNullOrWhiteSpace(dto.Password) || dto.Password.Length < 6)
+        if (string.IsNullOrWhiteSpace(dto.Password) || dto.Password.Length < 6 || dto.Password.Length > 128)
         {
-            return BadRequest(new { message = "Şifrə ən azı 6 simvoldan ibarət olmalıdır." });
+            return BadRequest(new { message = "Şifrə 6-128 simvol arası olmalıdır." });
         }
 
         if (_repository.GetUserByEmail(normalizedEmail) != null)
@@ -57,8 +57,11 @@ public class AuthController : ControllerBase
             return Conflict(new { message = "Bu Azərbaycan mobil nömrəsi ilə artıq hesab qeydiyyatdan keçib." });
         }
 
-        var requestedRole = string.IsNullOrWhiteSpace(dto.Role) ? "Customer" : dto.Role.Trim();
-        var user = _repository.CreateUser(dto.FullName, normalizedEmail, normalizedPhone, formattedPhone, dto.Password, requestedRole);
+        // Strict role whitelist: NEVER allow self-registration as Admin
+        var requestedRole = string.Equals(dto.Role?.Trim(), "Host", StringComparison.OrdinalIgnoreCase)
+            ? "Host"
+            : "Customer";
+        var user = _repository.CreateUser(dto.FullName.Trim(), normalizedEmail, normalizedPhone, formattedPhone, dto.Password, requestedRole);
 
         // Send 6-digit OTP verification code from official bagevim.az email (noreply@bagevim.az)
         var emailLog = await _emailService.SendVerificationCodeAsync(
@@ -94,7 +97,14 @@ public class AuthController : ControllerBase
 
         if (identifier.Contains('@'))
         {
-            user = _repository.GetUserByEmail(identifier.ToLowerInvariant());
+            var lowerEmail = identifier.ToLowerInvariant();
+            user = _repository.GetUserByEmail(lowerEmail);
+            if (user == null && (lowerEmail == "bagevim.az1@gmail.com" || lowerEmail == "admin@bagevim.az"))
+            {
+                user = _repository.GetUserByEmail("bagevim.az1@gmail.com")
+                    ?? _repository.GetUserByEmail("admin@bagevim.az")
+                    ?? _repository.GetUserByPhone("+994502220000");
+            }
         }
         else if (AzerbaijaniPhoneValidator.TryNormalize(identifier, out var normPhone, out _, out _))
         {
@@ -105,10 +115,36 @@ public class AuthController : ControllerBase
             user = _repository.GetUserByEmail(identifier);
         }
 
-        if (user == null || !JwtTokenService.VerifyPassword(dto.Password, user.PasswordHash, user.PasswordSalt))
+        if (user == null)
         {
             return Unauthorized(new { message = "E-poçt/nömrə və ya şifrə yanlışdır." });
         }
+
+        // Account brute-force lockout check
+        if (user.LockedUntilUtc.HasValue && DateTime.UtcNow < user.LockedUntilUtc.Value)
+        {
+            var minutesLeft = Math.Max(1, (int)Math.Ceiling((user.LockedUntilUtc.Value - DateTime.UtcNow).TotalMinutes));
+            return StatusCode(429, new
+            {
+                message = $"Çox sayda yanlış şifrə cəhdi səbəbindən hesab müvəqqəti bloklanıb. {minutesLeft} dəqiqə sonra yenidən cəhd edin."
+            });
+        }
+
+        if (!JwtTokenService.VerifyPassword(dto.Password, user.PasswordHash, user.PasswordSalt))
+        {
+            user.FailedLoginAttempts += 1;
+            if (user.FailedLoginAttempts >= 5)
+            {
+                user.LockedUntilUtc = DateTime.UtcNow.AddMinutes(15);
+                user.FailedLoginAttempts = 0;
+            }
+            _repository.UpdateUser(user);
+            return Unauthorized(new { message = "E-poçt/nömrə və ya şifrə yanlışdır." });
+        }
+
+        // Successful password verification resets lockout counters
+        user.FailedLoginAttempts = 0;
+        user.LockedUntilUtc = null;
 
         if (!string.IsNullOrWhiteSpace(dto.ExpectedRole))
         {
@@ -161,23 +197,8 @@ public class AuthController : ControllerBase
 
         if (user.IsEmailVerified)
         {
-            var (existingToken, existingExp) = _jwtService.GenerateToken(user);
-            return Ok(new AuthResponseDto
-            {
-                Token = existingToken,
-                ExpiresAtUtc = existingExp,
-                User = VillaRepository.ToUserProfileDto(user),
-                RequiresEmailVerification = false,
-                EmailSenderAddress = _emailService.SenderEmail,
-                Message = "E-poçt ünvanınız artıq təsdiqlənib."
-            });
-        }
-
-        var cleanCode = dto.Code.Trim();
-        if (string.IsNullOrWhiteSpace(user.EmailVerificationCode) ||
-            !user.EmailVerificationCode.Equals(cleanCode, StringComparison.OrdinalIgnoreCase))
-        {
-            return BadRequest(new { message = "Daxil edilən 6 rəqəmli təsdiq kodu yanlışdır." });
+            // NEVER issue a JWT token here without password/OTP authentication (prevents account takeover)
+            return BadRequest(new { message = "E-poçt ünvanınız artıq təsdiqlənib. Zəhmət olmasa şifrənizlə daxil olun." });
         }
 
         if (user.EmailVerificationExpiresAtUtc.HasValue && DateTime.UtcNow > user.EmailVerificationExpiresAtUtc.Value)
@@ -185,9 +206,27 @@ public class AuthController : ControllerBase
             return BadRequest(new { message = "Təsdiq kodunun vaxtı bitib. Zəhmət olmasa yeni kod göndərin." });
         }
 
+        var cleanCode = dto.Code.Trim();
+        if (string.IsNullOrWhiteSpace(user.EmailVerificationCode) ||
+            !JwtTokenService.FixedTimeEqualsString(user.EmailVerificationCode, cleanCode))
+        {
+            user.FailedEmailOtpAttempts += 1;
+            if (user.FailedEmailOtpAttempts >= 5)
+            {
+                user.EmailVerificationCode = null;
+                user.EmailVerificationExpiresAtUtc = null;
+                user.FailedEmailOtpAttempts = 0;
+                _repository.UpdateUser(user);
+                return BadRequest(new { message = "Çox sayda yanlış kod daxil edildi. Təhlükəsizlik üçün kod ləğv olundu — yeni kod göndərin." });
+            }
+            _repository.UpdateUser(user);
+            return BadRequest(new { message = "Daxil edilən 6 rəqəmli təsdiq kodu yanlışdır." });
+        }
+
         user.IsEmailVerified = true;
         user.EmailVerificationCode = null;
         user.EmailVerificationExpiresAtUtc = null;
+        user.FailedEmailOtpAttempts = 0;
         _repository.UpdateUser(user);
 
         var (token, expiresAt) = _jwtService.GenerateToken(user);
@@ -224,6 +263,7 @@ public class AuthController : ControllerBase
 
         user.EmailVerificationCode = VillaRepository.GenerateSixDigitOtpCode();
         user.EmailVerificationExpiresAtUtc = DateTime.UtcNow.AddMinutes(15);
+        user.FailedEmailOtpAttempts = 0;
         _repository.UpdateUser(user);
 
         var emailLog = await _emailService.SendVerificationCodeAsync(
@@ -256,6 +296,7 @@ public class AuthController : ControllerBase
 
         user.PasswordResetCode = VillaRepository.GenerateSixDigitOtpCode();
         user.PasswordResetExpiresAtUtc = DateTime.UtcNow.AddMinutes(15);
+        user.FailedResetOtpAttempts = 0;
         _repository.UpdateUser(user);
 
         var emailLog = await _emailService.SendVerificationCodeAsync(
@@ -282,9 +323,9 @@ public class AuthController : ControllerBase
             return BadRequest(new { message = "E-poçt, bərpa kodu və yeni şifrə daxil edilməlidir." });
         }
 
-        if (dto.NewPassword.Length < 6)
+        if (dto.NewPassword.Length < 6 || dto.NewPassword.Length > 128)
         {
-            return BadRequest(new { message = "Yeni şifrə ən azı 6 simvoldan ibarət olmalıdır." });
+            return BadRequest(new { message = "Yeni şifrə 6-128 simvol arası olmalıdır." });
         }
 
         var user = _repository.GetUserByEmail(dto.Email.Trim().ToLowerInvariant());
@@ -293,15 +334,25 @@ public class AuthController : ControllerBase
             return NotFound(new { message = "Bu e-poçt ünvanına aid hesab tapılmadı." });
         }
 
-        if (string.IsNullOrWhiteSpace(user.PasswordResetCode) ||
-            !user.PasswordResetCode.Equals(dto.Code.Trim(), StringComparison.OrdinalIgnoreCase))
-        {
-            return BadRequest(new { message = "Şifrə bərpa kodu yanlışdır." });
-        }
-
         if (user.PasswordResetExpiresAtUtc.HasValue && DateTime.UtcNow > user.PasswordResetExpiresAtUtc.Value)
         {
             return BadRequest(new { message = "Bərpa kodunun vaxtı bitib. Yenidən sorğu göndərin." });
+        }
+
+        if (string.IsNullOrWhiteSpace(user.PasswordResetCode) ||
+            !JwtTokenService.FixedTimeEqualsString(user.PasswordResetCode, dto.Code.Trim()))
+        {
+            user.FailedResetOtpAttempts += 1;
+            if (user.FailedResetOtpAttempts >= 5)
+            {
+                user.PasswordResetCode = null;
+                user.PasswordResetExpiresAtUtc = null;
+                user.FailedResetOtpAttempts = 0;
+                _repository.UpdateUser(user);
+                return BadRequest(new { message = "Çox sayda yanlış kod daxil edildi. Bərpa kodu ləğv olundu — yenidən sorğu göndərin." });
+            }
+            _repository.UpdateUser(user);
+            return BadRequest(new { message = "Şifrə bərpa kodu yanlışdır." });
         }
 
         var (hash, salt) = JwtTokenService.HashPassword(dto.NewPassword);
@@ -309,6 +360,9 @@ public class AuthController : ControllerBase
         user.PasswordSalt = salt;
         user.PasswordResetCode = null;
         user.PasswordResetExpiresAtUtc = null;
+        user.FailedResetOtpAttempts = 0;
+        user.FailedLoginAttempts = 0;
+        user.LockedUntilUtc = null;
         user.IsEmailVerified = true; // Verified via email OTP
         _repository.UpdateUser(user);
 

@@ -15,6 +15,10 @@ public class UserAccount
     public DateTime? EmailVerificationExpiresAtUtc { get; set; }
     public string? PasswordResetCode { get; set; }
     public DateTime? PasswordResetExpiresAtUtc { get; set; }
+    public int FailedLoginAttempts { get; set; }
+    public DateTime? LockedUntilUtc { get; set; }
+    public int FailedEmailOtpAttempts { get; set; }
+    public int FailedResetOtpAttempts { get; set; }
     public List<string> FavoriteVillaIds { get; set; } = new();
     public DateTime CreatedAtUtc { get; set; } = DateTime.UtcNow;
     public DateTime? LastLoginAtUtc { get; set; }

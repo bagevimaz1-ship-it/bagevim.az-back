@@ -1,5 +1,6 @@
 using Bagevim.Api.Data;
 using Bagevim.Api.Models;
+using Bagevim.Api.Services;
 using Microsoft.AspNetCore.Mvc;
 
 namespace Bagevim.Api.Controllers;
@@ -39,15 +40,29 @@ public class HostsController : ControllerBase
 public class CustomersController : ControllerBase
 {
     private readonly VillaRepository _repository;
+    private readonly JwtTokenService _jwtService;
 
-    public CustomersController(VillaRepository repository)
+    public CustomersController(VillaRepository repository, JwtTokenService jwtService)
     {
         _repository = repository;
+        _jwtService = jwtService;
     }
 
     [HttpGet]
     public ActionResult<IEnumerable<UserProfileDto>> GetAllCustomers()
     {
+        var userId = _jwtService.ValidateTokenAndGetUserId(Request.Headers.Authorization.ToString());
+        if (string.IsNullOrWhiteSpace(userId))
+        {
+            return Unauthorized(new { message = "Müştəri siyahısını görmək üçün Admin girişi tələb olunur." });
+        }
+
+        var user = _repository.GetUserById(userId);
+        if (user == null || !user.Role.Equals("Admin", StringComparison.OrdinalIgnoreCase))
+        {
+            return StatusCode(403, new { message = "Bu əməliyyat üçün Admin səlahiyyəti tələb olunur." });
+        }
+
         return Ok(_repository.GetAllCustomers());
     }
 }
