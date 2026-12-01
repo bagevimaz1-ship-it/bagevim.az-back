@@ -256,9 +256,20 @@ public class EmailService
         using var request = new HttpRequestMessage(HttpMethod.Post, "https://api.resend.com/emails");
         request.Headers.Authorization = new AuthenticationHeaderValue("Bearer", ResendApiKey!);
 
+        var configuredFrom = FirstNonEmpty(
+            Environment.GetEnvironmentVariable("RESEND_FROM_EMAIL"),
+            Environment.GetEnvironmentVariable("SMTP_FROM_EMAIL"),
+            Environment.GetEnvironmentVariable("EMAIL_FROM"));
+
+        // Resend does not allow unverified @gmail.com senders; fall back to Resend's built-in onboarding@resend.dev
+        var resendFromEmail = !string.IsNullOrWhiteSpace(configuredFrom) &&
+                              !configuredFrom.EndsWith("@gmail.com", StringComparison.OrdinalIgnoreCase)
+            ? configuredFrom
+            : "onboarding@resend.dev";
+
         var payload = new
         {
-            from = $"{SenderName} <{SenderEmail}>",
+            from = $"bagevim.az <{resendFromEmail}>",
             to = new[] { toEmail },
             subject,
             html = htmlBody
