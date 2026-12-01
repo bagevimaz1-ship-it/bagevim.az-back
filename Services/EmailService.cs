@@ -52,6 +52,16 @@ public class EmailService
             _config["EmailSettings:FromName"])
         ?? "bagevim.az — Azərbaycanın Bağ Evləri";
 
+    private string? EmailWebhookUrl =>
+        FirstNonEmpty(
+            Environment.GetEnvironmentVariable("EMAIL_WEBHOOK_URL"),
+            _config["EmailSettings:WebhookUrl"]);
+
+    private string? EmailWebhookSecret =>
+        FirstNonEmpty(
+            Environment.GetEnvironmentVariable("EMAIL_WEBHOOK_SECRET"),
+            _config["EmailSettings:WebhookSecret"]);
+
     private string? BrevoApiKey =>
         FirstNonEmpty(
             Environment.GetEnvironmentVariable("BREVO_API_KEY"),
@@ -62,6 +72,7 @@ public class EmailService
             Environment.GetEnvironmentVariable("RESEND_API_KEY"),
             _config["EmailSettings:ResendApiKey"]);
 
+    private bool IsWebhookConfigured => !string.IsNullOrWhiteSpace(EmailWebhookUrl);
     private bool IsBrevoConfigured => !string.IsNullOrWhiteSpace(BrevoApiKey);
     private bool IsResendConfigured => !string.IsNullOrWhiteSpace(ResendApiKey);
 
@@ -78,9 +89,10 @@ public class EmailService
         }
     }
 
-    public bool IsLiveSmtpConfigured => IsBrevoConfigured || IsResendConfigured || IsRawSmtpConfigured;
+    public bool IsLiveSmtpConfigured => IsWebhookConfigured || IsBrevoConfigured || IsResendConfigured || IsRawSmtpConfigured;
 
     public string ActiveProvider =>
+        IsWebhookConfigured ? "GmailAppsScriptWebhook" :
         IsBrevoConfigured ? "BrevoHttpsApi" :
         IsResendConfigured ? "ResendHttpsApi" :
         IsRawSmtpConfigured ? "LiveSmtp" :
@@ -122,7 +134,23 @@ public class EmailService
             SentAtUtc = DateTime.UtcNow
         };
 
-        if (IsBrevoConfigured)
+        if (IsWebhookConfigured)
+        {
+            try
+            {
+                await SendViaWebhookAsync(toEmail, fullName, subject, htmlBody);
+                emailLog.SentViaSmtp = true;
+                emailLog.DeliveryMode = "GmailAppsScriptWebhook";
+                _logger.LogInformation("Verification email sent via Gmail Apps Script Webhook to {To}", toEmail);
+            }
+            catch (Exception ex)
+            {
+                _logger.LogWarning(ex, "Gmail Apps Script Webhook send failed; falling back to SandboxQueue for {To}", toEmail);
+                emailLog.SentViaSmtp = false;
+                emailLog.DeliveryMode = $"SandboxQueue (Webhook Error: {ex.Message})";
+            }
+        }
+        else if (IsBrevoConfigured)
         {
             try
             {
@@ -225,6 +253,39 @@ public class EmailService
         lock (_lock)
         {
             return _outbox.ToList();
+        }
+    }
+
+    private async Task SendViaWebhookAsync(string toEmail, string toName, string subject, string htmlBody)
+    {
+        using var request = new HttpRequestMessage(HttpMethod.Post, EmailWebhookUrl!);
+        var payload = new
+        {
+            secret = EmailWebhookSecret ?? string.Empty,
+            to = toEmail,
+            toName = string.IsNullOrWhiteSpace(toName) ? toEmail : toName,
+            fromName = SenderName,
+            subject,
+            html = htmlBody
+        };
+
+        request.Content = new StringContent(JsonSerializer.Serialize(payload), Encoding.UTF8, "application/json");
+        using var response = await _httpClient.SendAsync(request);
+        var body = await response.Content.ReadAsStringAsync();
+
+        if (!response.IsSuccessStatusCode)
+        {
+            throw new HttpRequestException($"Webhook HTTP {(int)response.StatusCode}: {body}");
+        }
+
+        if (body.Contains("<html", StringComparison.OrdinalIgnoreCase) && !body.Contains("\"ok\":true", StringComparison.OrdinalIgnoreCase))
+        {
+            throw new HttpRequestException("Apps Script Web App must be deployed with 'Who has access: Anyone'.");
+        }
+
+        if (body.Contains("\"ok\":false", StringComparison.OrdinalIgnoreCase))
+        {
+            throw new HttpRequestException($"Apps Script returned error: {body}");
         }
     }
 
